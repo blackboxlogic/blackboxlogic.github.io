@@ -50,7 +50,9 @@
 					<button type="button" class="step" data-step="-1" title="Previous check number">&minus;</button>
 					<button type="button" class="step" data-step="1" title="Next check number">+</button></span>
 				<input name="checkNo" inputmode="numeric" pattern="\d*" placeholder="1001"></label>
-			<label>Date <input name="date" type="date"></label>
+			<label><span class="lbl">Date
+					<button type="button" class="step" id="today" title="Set to today's date">Today</button></span>
+				<input name="date" type="date"></label>
 		</div>
 		<label>Pay to the order of <input name="payee"></label>
 		<label>Amount ($) <input name="amount" inputmode="decimal" placeholder="0.00"></label>
@@ -79,8 +81,7 @@
 				<button type="button" id="printBack" disabled>Print / Save back</button>
 			</div>
 		</fieldset>
-		<p class="note">Everything stays in your browser. Header, routing, account and the next check number
-			are remembered on this device; the check number goes up by one each time you print.
+		<p class="note">Everything stays in your browser. All fields are remembered on this device.
 			Print at 100% / "Actual size" (not "Fit to page"), or front and back won't line up.
 			For page 2, turn on two-sided printing and pick the same flip edge as above.
 			Some banks only accept checks printed with magnetic (MICR) toner.</p>
@@ -96,7 +97,8 @@
 // Font glyphs (micrenc.ttf): A = transit symbol, B = amount, C = on-us, D = dash. Advance is 0.5 em,
 // so an 18pt font gives exactly 0.125" pitch.
 const W = 8.5, H = 3.5, PITCH = 0.125, MICR_PT = 18, EDGE = 0.35;
-const KEEP = ['header', 'routing', 'account', 'checkNo', 'flip', 'duplex', 'backDy'];
+// Every named field is saved and restored.
+const KEEP = [...document.getElementById('f').elements].map(e => e.name).filter(Boolean);
 const CHECKBOXES = ['previewBack', 'duplex'];
 const PRINT_BUTTONS = ['print', 'printBack'];
 const MIN_PT = 7; // smallest size long text is shrunk to before it's flagged as not fitting
@@ -362,14 +364,10 @@ document.getElementById('print').onclick = () => {
 	const doc = build(v);
 	doc.autoPrint();
 	window.open(doc.output('bloburl'), '_blank');
-	if (/^\d+$/.test(v.checkNo)) {
-		f.checkNo.value = String(Number(v.checkNo) + 1).padStart(v.checkNo.length, '0');
-		refresh();
-	}
 };
 
 // Step the check number, keeping any leading zeros and never going below 0.
-document.querySelectorAll('button.step').forEach(b => b.onclick = e => {
+document.querySelectorAll('button.step[data-step]').forEach(b => b.onclick = e => {
 	e.preventDefault();
 	const cur = f.checkNo.value.replace(/\D/g, '');
 	const next = Math.max(0, Number(cur || 0) + Number(b.dataset.step));
@@ -389,10 +387,16 @@ function setToday() {
 	f.date.value = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
 }
 
+document.getElementById('today').onclick = e => {
+	e.preventDefault();
+	setToday();
+	refresh();
+};
+
 // Delete what's stored and put the form back to its defaults. Nothing is saved again until the
 // next edit.
 document.getElementById('forget').onclick = () => {
-	if (!confirm('Clear the saved header, routing, account, check number and printer settings from this browser?')) return;
+	if (!confirm('Clear all saved values from this browser?')) return;
 	store.clear();
 	f.reset();
 	setToday();
@@ -402,7 +406,7 @@ document.getElementById('forget').onclick = () => {
 // Restore saved fields, default the date to today, load the font, then draw.
 const saved = store.get();
 for (const k of KEEP) if (k in saved) CHECKBOXES.includes(k) ? f[k].checked = saved[k] : f[k].value = saved[k];
-setToday();
+if (!f.date.value) setToday();
 f.addEventListener('input', () => refresh());
 // The font is fetched from this site and embedded in each PDF. Printing is enabled only once it's here.
 fetch('../micrenc.ttf').then(r => {
