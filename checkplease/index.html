@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Check Please</title>
+	<link rel="canonical" href="https://www.hennings.earth/checkplease/">
+	<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"
+		integrity="sha512-qZvrmS2ekKPF2mSznTQsxqPgnpkI4DNTlrdUmTzrDgektczlKNRRhy5X5AAOnx5S09ydFYWWNSfcEqDTTHgtNA=="
+		crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+	<style>
+		@font-face { font-family: micrenc; src: url('../micrenc.ttf'); }
+		body { font-family: system-ui, sans-serif; margin: 0; padding: 1rem; display: flex; flex-wrap: wrap; gap: 1.5rem; }
+		h1 { margin: 0 0 .5rem; }
+		form { flex: 0 1 360px; display: grid; gap: .6rem; }
+		label { display: grid; gap: .2rem; font-size: .85rem; font-weight: 600; }
+		input, textarea, select { font: inherit; font-weight: normal; padding: .35rem .45rem; }
+		fieldset { display: grid; gap: .6rem; border: 1px solid #999; }
+		#singleSided:not([hidden]) { display: grid; gap: .6rem; }
+		legend { font-size: .85rem; font-weight: 600; }
+		textarea { resize: vertical; }
+		.row { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; }
+		.check { display: flex; align-items: center; gap: .4rem; font-weight: normal; }
+		.warn { color: #c00; font-size: .8rem; min-height: 1em; }
+		button { font: inherit; font-weight: 600; padding: .6rem; cursor: pointer; }
+		button:disabled { cursor: wait; opacity: .5; }
+		.lbl { display: flex; align-items: center; gap: .3rem; }
+		button.step { padding: 0 .45rem; line-height: 1.2; font-size: .85rem; }
+		.note { font-size: .75rem; opacity: .7; }
+		#preview { position: relative; flex: 1 1 600px; min-height: 80vh; border: 1px solid #999; }
+		#preview iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0;
+			opacity: 0; transition: opacity .25s; }
+		#preview iframe.on { opacity: 1; }
+		#preview iframe.top { z-index: 1; }
+		#preview.none { min-height: 0; padding: 1rem; }
+		@media (prefers-color-scheme: dark) {
+			body { background: #000; color: #fff; }
+			input, textarea, select { background: #111; color: #fff; border: 1px solid #555; }
+		}
+	</style>
+</head>
+<body>
+	<form id="f" autocomplete="off" onsubmit="return false">
+		<h1>Check Please</h1>
+		<label>Header (name, address, bank...)
+			<textarea name="header" rows="4" placeholder="Jane Doe&#10;123 Main St&#10;Anytown, ME 04000"></textarea>
+		</label>
+		<div class="row">
+			<label><span class="lbl">Check number
+					<button type="button" class="step" data-step="-1" title="Previous check number">&minus;</button>
+					<button type="button" class="step" data-step="1" title="Next check number">+</button></span>
+				<input name="checkNo" inputmode="numeric" pattern="\d*" placeholder="1001"></label>
+			<label>Date <input name="date" type="date"></label>
+		</div>
+		<label>Pay to the order of <input name="payee"></label>
+		<label>Amount ($) <input name="amount" inputmode="decimal" placeholder="0.00"></label>
+		<label>Memo <input name="memo"></label>
+		<div class="row">
+			<label>Routing number <input name="routing" inputmode="numeric" maxlength="9" placeholder="9 digits"></label>
+			<label>Account number <input name="account" inputmode="numeric" placeholder="digits, dashes ok"></label>
+		</div>
+		<div class="warn" id="warn"></div>
+		<!-- Print buttons stay disabled until the MICR font has loaded. -->
+		<button type="button" id="print" disabled>Print / Save PDF</button>
+		<fieldset>
+			<legend>Back of check</legend>
+			<label>Paper flips on
+				<select name="flip">
+					<option value="long">Long edge (duplex default; check stays at top)</option>
+					<option value="short">Short edge (check ends up at bottom)</option>
+				</select>
+			</label>
+			<label>Nudge back down (inches; negative moves it up)
+				<input name="backDy" inputmode="decimal" placeholder="0"></label>
+			<label class="check"><input type="checkbox" name="duplex" checked> I have a two-sided printer</label>
+			<!-- One-sided printers: the back is its own PDF, printed after re-feeding the sheet. -->
+			<div id="singleSided" hidden>
+				<label class="check"><input type="checkbox" name="previewBack"> Preview the back</label>
+				<button type="button" id="printBack" disabled>Print / Save back</button>
+			</div>
+		</fieldset>
+		<p class="note">Everything stays in your browser. Header, routing, account and the next check number
+			are remembered on this device; the check number goes up by one each time you print.
+			Print at 100% / "Actual size" (not "Fit to page"), or front and back won't line up.
+			For page 2, turn on two-sided printing and pick the same flip edge as above.
+			Some banks only accept checks printed with magnetic (MICR) toner.</p>
+		<button type="button" id="forget">Clear saved values</button>
+	</form>
+	<!-- Two frames: the new PDF loads in the hidden one, then fades in over the old one. -->
+	<div id="preview"><iframe title="Check preview"></iframe><iframe title="Check preview"></iframe></div>
+
+<script>
+// Layout follows ANSI X9.13 (check-on-top, 8.5" x 3.5"): MICR E-13B at 8 chars/inch, bottom of
+// characters 3/16" from the check's bottom edge, positions counted from the right edge, position 1
+// ending 5/16" from it. Nothing but the MICR line is printed in the bottom 5/8" (the clear band).
+// Font glyphs (micrenc.ttf): A = transit symbol, B = amount, C = on-us, D = dash. Advance is 0.5 em,
+// so an 18pt font gives exactly 0.125" pitch.
+const W = 8.5, H = 3.5, PITCH = 0.125, MICR_PT = 18, EDGE = 0.35;
+const KEEP = ['header', 'routing', 'account', 'checkNo', 'flip', 'duplex', 'backDy'];
+const CHECKBOXES = ['previewBack', 'duplex'];
+const PRINT_BUTTONS = ['print', 'printBack'];
+const MIN_PT = 7; // smallest size long text is shrunk to before it's flagged as not fitting
+const f = document.getElementById('f');
+let micrB64 = null, fontError = '';
+
+// localStorage can throw (storage blocked) and its value can be corrupt; neither may stop the page.
+const store = {
+	get() {
+		try {
+			const o = JSON.parse(localStorage.getItem('checkplease'));
+			return o && typeof o === 'object' ? o : {};
+		} catch { return {}; }
+	},
+	set(o) { try { localStorage.setItem('checkplease', JSON.stringify(o)); } catch { } },
+	clear() { try { localStorage.removeItem('checkplease'); } catch { } },
+};
+
+const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven',
+	'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+function under1000(n) {
+	const h = Math.floor(n / 100), r = n % 100, out = [];
+	if (h) out.push(ONES[h] + ' Hundred');
+	if (r >= 20) out.push(TENS[Math.floor(r / 10)] + (r % 10 ? '-' + ONES[r % 10] : ''));
+	else if (r) out.push(ONES[r]);
+	return out.join(' ');
+}
+function amountWords(cents) {
+	let d = Math.floor(cents / 100);
+	const parts = [];
+	for (const scale of ['', ' Thousand', ' Million', ' Billion']) {
+		if (d % 1000) parts.unshift(under1000(d % 1000) + scale);
+		d = Math.floor(d / 1000);
+	}
+	return (parts.join(' ') || 'Zero') + ' and ' + String(cents % 100).padStart(2, '0') + '/100';
+}
+function parseCents(s) {
+	const n = Number(String(s).replace(/[$,\s]/g, ''));
+	// amountWords only goes up to billions, so stop below $1 trillion.
+	return s.trim() && isFinite(n) && n >= 0 && n < 1e12 ? Math.round(n * 100) : null;
+}
+function routingOk(r) {
+	if (!/^\d{9}$/.test(r)) return false;
+	const d = [...r].map(Number);
+	return (3 * (d[0] + d[3] + d[6]) + 7 * (d[1] + d[4] + d[7]) + d[2] + d[5] + d[8]) % 10 === 0;
+}
+function vals() {
+	const v = Object.fromEntries(new FormData(f));
+	CHECKBOXES.forEach(k => v[k] = f[k].checked);
+	return v;
+}
+
+function validate(v) {
+	const w = fontError ? [fontError] : [];
+	if (v.routing && !routingOk(v.routing)) w.push('Routing number fails the ABA checksum.');
+	if (v.account && !/^[\d-]+$/.test(v.account)) w.push('Account number: digits and dashes only.');
+	if (v.checkNo && !/^\d+$/.test(v.checkNo)) w.push('Check number: digits only.');
+	if (v.amount && parseCents(v.amount) === null) w.push('Amount must be a number under $1 trillion.');
+	if (v.backDy && !isFinite(Number(v.backDy))) w.push('Nudge is not a number.');
+	if (onUs(v).length > 18) w.push('Account + check number too long for the MICR on-us field.');
+	return w;
+}
+// On-us field (positions 14-31): account, on-us symbol, space, check number.
+function onUs(v) {
+	const acct = v.account.replace(/[^\d-]/g, '').replace(/-/g, 'D');
+	return acct ? acct + 'C' + (v.checkNo ? ' ' + v.checkNo.replace(/\D/g, '') : '') : '';
+}
+
+// Draws the front (and the back as page 2 when duplex). Text that's too wide for its spot is shrunk,
+// down to MIN_PT; if it still doesn't fit, a warning naming the field is added to `warn`.
+function build(v, warn = []) {
+	const doc = new jspdf.jsPDF({ unit: 'in', format: 'letter' });
+	const line = (x1, y, x2) => doc.line(x1, y, x2, y);
+	const font = (style, pt) => { doc.setFont('helvetica', style); doc.setFontSize(pt); };
+	// Draw s at (x, y) no wider than maxW; returns the drawn width.
+	const fit = (s, x, y, maxW, style, pt, label, opts) => {
+		font(style, pt);
+		for (let size = pt; size > MIN_PT && doc.getTextWidth(s) > maxW; size -= 0.5) doc.setFontSize(size - 0.5);
+		const w = doc.getTextWidth(s);
+		if (w > maxW) warn.push(`${label} is too long to fit.`);
+		doc.text(s, x, y, opts);
+		return w;
+	};
+	doc.setLineWidth(0.01);
+
+	// Cut line along the check's bottom edge.
+	doc.setLineDashPattern([0.08, 0.06], 0); doc.setDrawColor(150);
+	line(EDGE, H, W - EDGE);
+	doc.setLineDashPattern([], 0); doc.setDrawColor(0);
+
+	// Header, top left: first line bold. Lines must end by y = 1.2 (above "PAY TO THE") and x = 5.7
+	// (left of "DATE"), so many lines get tighter spacing and proportionally smaller type.
+	const hdr = v.header.replace(/\s+$/, '').split(/\r?\n/);
+	const gap = hdr.length > 1 ? Math.min(0.16, 0.7 / (hdr.length - 1)) : 0.16, scale = gap / 0.16;
+	if (9 * scale < MIN_PT - 1) warn.push('Header has too many lines.');
+	hdr.forEach((t, i) => fit(t, 0.4, 0.5 + i * gap, 5.3, i ? 'normal' : 'bold', (i ? 9 : 11) * scale, `Header line ${i + 1}`));
+
+	// Check number, top right.
+	if (v.checkNo) fit(v.checkNo, W - 0.4, 0.5, 2, 'bold', 12, 'Check number', { align: 'right' });
+
+	// Date.
+	font('normal', 7); doc.text('DATE', 5.85, 1.0);
+	line(6.25, 1.03, W - 0.4);
+	if (v.date) {
+		const [y, m, d] = v.date.split('-');
+		font('normal', 11); doc.text(`${m}/${d}/${y}`, 6.35, 0.98);
+	}
+
+	// Payee line and amount box.
+	font('normal', 7); doc.text('PAY TO THE', 0.4, 1.44); doc.text('ORDER OF', 0.4, 1.56);
+	line(1.15, 1.6, 6.55);
+	if (v.payee) fit(v.payee, 1.25, 1.55, 5.25, 'normal', 12, 'Payee');
+	font('bold', 12); doc.text('$', 6.68, 1.55);
+	doc.rect(6.85, 1.33, W - 0.4 - 6.85, 0.3);
+	const cents = parseCents(v.amount);
+	if (cents !== null) {
+		const amt = (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2 });
+		fit(amt, W - 0.48, 1.55, 1.1, 'bold', 12, 'Amount', { align: 'right' });
+	}
+
+	// Amount in words, with the rest of the line filled so nothing can be added.
+	line(0.4, 2.02, 7.35);
+	font('normal', 8); doc.text('DOLLARS', 7.42, 2.0);
+	if (cents !== null) {
+		const end = 0.45 + fit(amountWords(cents), 0.45, 1.97, 6.85, 'normal', 11, 'Amount in words') + 0.08;
+		if (end < 7.25) line(end, 1.93, 7.3);
+	}
+
+	// Memo (left) and blank signature line (right), above the 5/8" clear band.
+	font('normal', 7); doc.text('MEMO', 0.4, 2.7);
+	line(0.8, 2.73, 4.0);
+	if (v.memo) fit(v.memo, 0.88, 2.68, 3.05, 'normal', 10, 'Memo');
+	line(4.9, 2.73, W - 0.4);
+
+	// MICR line: transit field at positions 43-33, on-us field ending at position 14.
+	if (micrB64) {
+		doc.addFileToVFS('micrenc.ttf', micrB64);
+		doc.addFont('micrenc.ttf', 'micr', 'normal');
+		doc.setFont('micr', 'normal'); doc.setFontSize(MICR_PT);
+		const put = (str, lastPos) => [...str].forEach((ch, i) => {
+			const pos = lastPos + str.length - 1 - i;
+			if (ch !== ' ') doc.text(ch, W - 0.3125 - pos * PITCH, H - 0.1875);
+		});
+		if (v.routing) put('A' + v.routing.replace(/\D/g, '') + 'A', 33);
+		put(onUs(v), 14);
+	}
+	if (v.duplex) { doc.addPage('letter'); buildBack(v, doc); }
+	return doc;
+}
+
+// Back of the same sheet. Reg CC (12 CFR 229.35) puts the payee endorsement within 1.5" of the
+// trailing edge, which is the check's LEFT edge seen from the front. Flipping a letter page on its
+// long edge maps front (x, y) to back (8.5 - x, y): the check stays at the top and its trailing edge
+// is on the back's right. Flipping on the short edge maps front (x, y) to back (x, 11 - y): the
+// check is at the bottom and upside down, trailing edge on the left.
+// Content is laid out in "endorsement" coordinates: u runs along the 3.5" edge (the reading
+// direction when the check is turned so the trailing edge is up), d is the distance in from the
+// trailing edge.
+function buildBack(v, doc = new jspdf.jsPDF({ unit: 'in', format: 'letter' })) {
+	const short = v.flip === 'short';
+	// Nudge moves everything on the back down the page (as printed) to fix printer misregistration.
+	const dy = Number(v.backDy) || 0;
+	const P = (u, d) => short ? [d, 11 - u + dy] : [W - d, u + dy];
+	const angle = short ? 90 : -90;
+	const line = (u1, d1, u2, d2 = d1) => doc.line(...P(u1, d1), ...P(u2, d2));
+	const text = (s, u, d, style, pt) => {
+		doc.setFont('helvetica', style); doc.setFontSize(pt);
+		doc.text(s, ...P(u, d), { angle });
+	};
+	doc.setLineWidth(0.01);
+
+	// Cut line along the check's bottom edge (u = 3.5), matching the front's.
+	doc.setLineDashPattern([0.08, 0.06], 0); doc.setDrawColor(150);
+	doc.line(...P(H, EDGE), ...P(H, W - EDGE));
+	doc.setLineDashPattern([], 0); doc.setDrawColor(0);
+
+	// All ink stays at least EDGE (0.35") from the paper's edges, which printers may not reach.
+	// "ENDORSE HERE" cap tops sit at d = 0.45 - 0.08.
+	text('ENDORSE HERE', 0.4, 0.45, 'bold', 8);
+	text('X', 0.4, 0.72, 'normal', 11);
+	line(0.55, 0.72, 3.2);
+	line(0.4, 0.96, 3.2);
+	line(0.4, 1.2, 3.2);
+
+	// Mobile deposit check box, then the 1.5" limit and the bank-use notice below it.
+	const b = 0.1, bu = 0.4, bd = 1.4;
+	line(bu, bd, bu + b); line(bu + b, bd, bu + b, bd - b); line(bu + b, bd - b, bu); line(bu, bd - b, bu, bd);
+	text('Check here if mobile deposit', bu + b + 0.06, bd, 'normal', 6);
+
+	doc.setLineWidth(0.02);
+	line(EDGE, 1.5, 3.35);
+	text('DO NOT WRITE, STAMP, OR SIGN BELOW THIS LINE', 0.4, 1.63, 'bold', 6);
+	text('RESERVED FOR FINANCIAL INSTITUTION USE', 0.4, 1.74, 'normal', 6);
+	return doc;
+}
+
+// Cross-fade: load the new PDF into the hidden frame underneath, and once it has loaded (plus a
+// moment for the viewer to draw), raise it and fade it in over 0.25s (CSS), then hide the old frame.
+// A newer render cancels a load that hasn't finished. During a fade the old frame still shows
+// through, so it can't be reloaded yet: the newest render waits and starts when the fade ends.
+const frames = [...document.querySelectorAll('#preview iframe')];
+let cur = 0, gen = 0, fading = false, pending = null;
+
+// Mobile browsers only: most phone browsers (Chrome and Firefox on Android, for example) can't show a
+// PDF inside a page, so they report navigator.pdfViewerEnabled === false and get a message instead
+// of an empty preview. Printing still works there. This could be fixed by drawing the preview with
+// pdf.js (Mozilla's PDF renderer) onto a canvas, which works in every browser.
+let canPreview = navigator.pdfViewerEnabled !== false;
+function noPreview() {
+	canPreview = false;
+	const p = document.getElementById('preview');
+	p.classList.add('none');
+	p.textContent = 'Preview not available in this browser. Use Print / Save PDF to see the check.';
+}
+if (!canPreview) noPreview();
+function show(url) {
+	if (fading) {
+		if (pending) URL.revokeObjectURL(pending);
+		pending = url;
+		return;
+	}
+	const g = ++gen, next = frames[1 - cur], prev = frames[cur];
+	const oldUrl = next.dataset.url;
+	next.onload = () => setTimeout(() => {
+		if (g !== gen) return;
+		fading = true;
+		next.classList.add('top', 'on');
+		prev.classList.remove('top');
+		cur = frames.indexOf(next);
+		setTimeout(() => {
+			prev.classList.remove('on');
+			fading = false;
+			if (pending) { const p = pending; pending = null; show(p); }
+		}, 275); // just past the fade
+	}, 75);
+	next.dataset.url = url;
+	next.src = url + '#toolbar=0&view=FitH';
+	if (oldUrl) setTimeout(() => URL.revokeObjectURL(oldUrl), 2000);
+}
+
+let lastUrl = null, timer = null;
+// Redraw the preview; save the kept fields unless told not to.
+function refresh(save = true) {
+	clearTimeout(timer);
+	timer = setTimeout(() => {
+		const v = vals();
+		const warns = validate(v);
+		document.getElementById('singleSided').hidden = v.duplex;
+		// Built even without a preview: building the front is what finds text that doesn't fit.
+		const doc = v.previewBack && !v.duplex ? buildBack(v) : build(v, warns);
+		document.getElementById('warn').textContent = warns.join(' ');
+		if (canPreview) show(lastUrl = doc.output('bloburl'));
+		if (!save) return;
+		const keep = {}; KEEP.forEach(k => keep[k] = v[k]);
+		store.set(keep);
+	}, 300);
+}
+
+document.getElementById('print').onclick = () => {
+	if (!micrB64) return;
+	const v = vals();
+	const doc = build(v);
+	doc.autoPrint();
+	window.open(doc.output('bloburl'), '_blank');
+	if (/^\d+$/.test(v.checkNo)) {
+		f.checkNo.value = String(Number(v.checkNo) + 1).padStart(v.checkNo.length, '0');
+		refresh();
+	}
+};
+
+// Step the check number, keeping any leading zeros and never going below 0.
+document.querySelectorAll('button.step').forEach(b => b.onclick = e => {
+	e.preventDefault();
+	const cur = f.checkNo.value.replace(/\D/g, '');
+	const next = Math.max(0, Number(cur || 0) + Number(b.dataset.step));
+	f.checkNo.value = String(next).padStart(cur.length, '0');
+	refresh();
+});
+
+document.getElementById('printBack').onclick = () => {
+	if (!micrB64) return;
+	const doc = buildBack(vals());
+	doc.autoPrint();
+	window.open(doc.output('bloburl'), '_blank');
+};
+
+function setToday() {
+	const t = new Date();
+	f.date.value = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+}
+
+// Delete what's stored and put the form back to its defaults. Nothing is saved again until the
+// next edit.
+document.getElementById('forget').onclick = () => {
+	if (!confirm('Clear the saved header, routing, account, check number and printer settings from this browser?')) return;
+	store.clear();
+	f.reset();
+	setToday();
+	refresh(false);
+};
+
+// Restore saved fields, default the date to today, load the font, then draw.
+const saved = store.get();
+for (const k of KEEP) if (k in saved) CHECKBOXES.includes(k) ? f[k].checked = saved[k] : f[k].value = saved[k];
+setToday();
+f.addEventListener('input', () => refresh());
+// The font is fetched from this site and embedded in each PDF. Printing is enabled only once it's here.
+fetch('../micrenc.ttf').then(r => {
+	if (!r.ok) throw new Error('HTTP ' + r.status);
+	return r.arrayBuffer();
+}).then(buf => {
+	let s = ''; new Uint8Array(buf).forEach(b => s += String.fromCharCode(b));
+	micrB64 = btoa(s);
+	PRINT_BUTTONS.forEach(id => document.getElementById(id).disabled = false);
+}).catch(e => fontError = `Could not load the MICR font (${e.message}); printing is disabled.`)
+	.finally(() => refresh());
+</script>
+</body>
+</html>
